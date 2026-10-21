@@ -1031,6 +1031,29 @@ def session_send(request, slug, session_id):
     if not message:
         return Response({'detail': 'Message is required.'}, status=status.HTTP_400_BAD_REQUEST)
 
+    # Free-tier daily cap for platform-key users (BYOK users are unlimited).
+    # PH-readiness gate 3: a launch spike must not run away with the
+    # platform's LLM token budget.
+    from saasclaw_engine.public_api.usage_limits import check_daily_usage
+
+    over_limit = check_daily_usage(user)
+    if over_limit:
+        resp = Response(
+            {
+                'detail': (
+                    'Daily free usage limit reached '
+                    f"({over_limit['tokens_used']:,}/{over_limit['token_limit']:,} tokens, "
+                    f"{over_limit['messages_used']}/{over_limit['message_limit']} messages in the last 24h). "
+                    'Add your own provider key under Settings > Provider Keys for unlimited use, '
+                    'or try again tomorrow.'
+                ),
+                'usage': over_limit,
+            },
+            status=status.HTTP_429_TOO_MANY_REQUESTS,
+        )
+        resp['Retry-After'] = '3600'
+        return resp
+
     model_override = request.data.get('model', None)
 
     workspace = _project_workspace(project)
