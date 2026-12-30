@@ -1471,7 +1471,15 @@ def _project_status_tool(workspace_path, section=""):
     if "all" in sections:
         parts.append("=== Project Info ===")
         parts.append(f"  Slug: {slug}")
-        parts.append(f"  Runtime: {project.runtime or 'unknown'}")
+        # 2026-12-30: Project has no `runtime` field — the runtime kind lives on each
+        # Environment. Reading it raised AttributeError: HTTP 500 on
+        # GET /api/v1/projects/<slug>/status/ and a failing wizard project_status tool.
+        try:
+            kinds = [f"{e.name}: {e.runtime_kind}" for e in project.environments.all()]
+        except Exception:
+            kinds = []
+        parts.append(f"  Runtime: {', '.join(kinds) if kinds else (project.framework or 'unknown')}")
+        parts.append(f"  Framework: {project.framework or 'unknown'}")
         parts.append(f"  Preview: {project.preview_domain or 'not set'}")
         if project.form_api_key:
             parts.append(f"  Form API key: {project.form_api_key[:12]}***")
