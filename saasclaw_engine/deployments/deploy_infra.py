@@ -576,9 +576,13 @@ def _pick_ssl_certs(domain):
     )
 
 
-def _ensure_systemd_service(service_name, cwd, env_file, exec_start,
-                            user='saasclaw', description=''):
-    """Write (or overwrite) a systemd unit file and reload daemon."""
+def _build_unit_text(service_name, cwd, env_file, exec_start,
+                     user='saasclaw', description='', environment_lines=None):
+    """Build the systemd unit text (pure — no side effects).
+
+    ``environment_lines`` lets callers add Environment= lines (e.g.
+    DOTNET_ROOT for .NET apps) before the EnvironmentFile line.
+    """
     if not description:
         description = 'SaaSClaw service for ' + service_name
     unit_lines = [
@@ -590,6 +594,8 @@ def _ensure_systemd_service(service_name, cwd, env_file, exec_start,
         'Type=simple',
         'WorkingDirectory=' + cwd,
     ]
+    if environment_lines:
+        unit_lines.extend(environment_lines)
     if env_file:
         unit_lines.append('EnvironmentFile=' + env_file)
     unit_lines.extend([
@@ -602,7 +608,16 @@ def _ensure_systemd_service(service_name, cwd, env_file, exec_start,
         'WantedBy=multi-user.target',
         '',
     ])
-    unit = '\n'.join(unit_lines)
+    return '\n'.join(unit_lines)
+
+
+def _ensure_systemd_service(service_name, cwd, env_file, exec_start,
+                            user='saasclaw', description='', environment_lines=None):
+    """Write (or overwrite) a systemd unit file and reload daemon."""
+    unit = _build_unit_text(
+        service_name, cwd, env_file, exec_start,
+        user=user, description=description, environment_lines=environment_lines,
+    )
     service_file = Path('/etc/systemd/system/' + service_name + '.service')
     subprocess.run(
         ['sudo', 'tee', str(service_file)],

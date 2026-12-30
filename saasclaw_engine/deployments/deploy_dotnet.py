@@ -7,6 +7,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import subprocess
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -26,25 +27,195 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+# Version-agnostic .NET install root (same location for every SDK version).
+_DOTNET_INSTALL_DIR = '/usr/local/share/dotnet'
 
-def _ensure_dotnet_sdk(log_file: Path) -> str:
-    """Ensure .NET SDK is installed. Returns the dotnet binary path."""
+
+def _tfm_version(tfm: str):
+    """Parse a target framework moniker: 'net10.0' -> (10, 0).
+
+    Returns None for anything that is not a plain netX.Y moniker
+    (e.g. netstandard2.0, net48, net8.0-windows).
+    """
+    m = re.fullmatch(r'net(\d+)\.(\d+)', (tfm or '').strip())
+    if not m:
+        return None
+    return (int(m.group(1)), int(m.group(2)))
+
+
+def _pick_target_framework(tfms):
+    """Pick the deploy framework from a list of monikers (multi-target).
+
+    Prefers the highest netX.Y version; ties go to the moniker without a
+    platform suffix (net8.0 over net8.0-windows). Returns None when no
+    plain netX.Y moniker is present.
+    """
+    best = None
+    best_ver = None
+    for tfm in tfms or []:
+        ver = _tfm_version(tfm)
+        if ver is None:
+            continue
+        if (best_ver is None or ver > best_ver
+                or (ver == best_ver and '-' not in tfm and '-' in (best or ''))):
+            best, best_ver = tfm.strip(), ver
+    return best
+
+
+def _detect_target_framework(repo_path: Path):
+    """Derive the deploy target framework from the project's csproj.
+
+    Reads <TargetFramework> / <TargetFrameworks> (multi-target: highest
+    version wins). Returns None when no TFM can be derived — the deploy
+    then relies on dotnet's default framework resolution instead of
+    hardcoding a version.
+    """
+    csprojs = sorted(repo_path.glob('*.csproj'))
+    if not csprojs:
+        csprojs = [p for p in repo_path.glob('**/*.csproj')
+                   if 'obj' not in p.parts and 'bin' not in p.parts]
+    tfms = []
+    for csproj in csprojs:
+        try:
+            content = csproj.read_text(errors='replace')
+        except OSError:
+            continue
+        m = re.search(r'<TargetFramework>\s*([^<\s]+)\s*</TargetFramework>', content)
+        if m:
+            tfms.append(m.group(1))
+        m = re.search(r'<TargetFrameworks>\s*([^<]+?)\s*</TargetFrameworks>', content)
+        if m:
+            tfms.extend(t.strip() for t in m.group(1).split(';') if t.strip())
+    return _pick_target_framework(tfms)
+
+
+def _dotnet_sdk_versions(dotnet: str):
+    """Installed SDK versions as reported by `dotnet --list-sdks` (['9.0.315', ...])."""
+    r = subprocess.run([dotnet, '--list-sdks'], capture_output=True, text=True, timeout=30)
+    return [line.split()[0] for line in (r.stdout or '').splitlines() if line.strip()]
+
+
+def _dotnet_runtime_versions(dotnet: str, runtime_name: str):
+    """Installed versions of one shared runtime (e.g. Microsoft.NETCore.App)."""
+    r = subprocess.run([dotnet, '--list-runtimes'], capture_output=True, text=True, timeout=30)
+    versions = []
+    for line in (r.stdout or '').splitlines():
+        parts = line.strip().split()
+        if len(parts) >= 2 and parts[0] == runtime_name:
+            versions.append(parts[1])
+    return versions
+
+
+def _csproj_targets_aspnet(repo_path: Path) -> bool:
+    """True when the project uses the Web SDK (needs Microsoft.AspNetCore.App to run)."""
+    for csproj in repo_path.glob('*.csproj'):
+        content = csproj.read_text(errors='replace')
+        if re.search(r'<Project\s+Sdk="Microsoft\.NET\.Sdk\.Web"', content, re.IGNORECASE) \
+                or 'Microsoft.AspNetCore.App' in content:
+            return True
+    return False
+
+
+def _ensure_framework_toolchain(dotnet: str, repo_path: Path, target_framework: str, log_file: Path) -> None:
+    """Fail fast when the project's target framework has no matching SDK/runtime.
+
+    The error names exactly which component is missing so the deploy log
+    says what to install instead of failing later with a cryptic MSBuild
+    or startup error.
+    """
+    ver = _tfm_version(target_framework)
+    if ver is None:
+        return
+    want = f'{ver[0]}.{ver[1]}'
+    sdks = _dotnet_sdk_versions(dotnet)
+    if not any(s.startswith(want + '.') for s in sdks):
+        raise RuntimeError(
+            f'.NET SDK {want}.x is required to build this project '
+            f'(TargetFramework={target_framework}) but is not installed. '
+            f'Installed SDKs: {", ".join(sdks) or "none"}. '
+            f'Install it with: dotnet-install.sh --channel {want} --install-dir {_DOTNET_INSTALL_DIR}'
+        )
+    runtimes = _dotnet_runtime_versions(dotnet, 'Microsoft.NETCore.App')
+    if not any(v.startswith(want + '.') for v in runtimes):
+        raise RuntimeError(
+            f'.NET runtime Microsoft.NETCore.App {want}.x is required to run this project '
+            f'(TargetFramework={target_framework}) but is not installed. '
+            f'Installed runtimes: {", ".join(runtimes) or "none"}.'
+        )
+    if _csproj_targets_aspnet(repo_path):
+        aspnet = _dotnet_runtime_versions(dotnet, 'Microsoft.AspNetCore.App')
+        if not any(v.startswith(want + '.') for v in aspnet):
+            raise RuntimeError(
+                f'.NET runtime Microsoft.AspNetCore.App {want}.x is required to run this '
+                f'ASP.NET project (TargetFramework={target_framework}) but is not installed. '
+                f'Installed runtimes: {", ".join(aspnet) or "none"}.'
+            )
+    with log_file.open('a', encoding='utf-8') as h:
+        h.write(f'.NET toolchain OK for {target_framework} (SDK {want}.x and matching runtimes present)\n')
+
+
+def _check_global_json(repo_path: Path, target_framework, log_file: Path) -> None:
+    """Fail when a pinned global.json SDK is OLDER than the project's target framework.
+
+    An SDK builds its own target framework and older ones, never a newer one — so a
+    newer pinned SDK (SDK 10 pinned, project net9.0) is fine and must not fail the deploy.
+    """
+    gj = repo_path / 'global.json'
+    if not target_framework or not gj.is_file():
+        return
+    ver = _tfm_version(target_framework)
+    if ver is None:
+        return
+    try:
+        data = json.loads(gj.read_text(errors='replace'))
+        pinned = (data.get('sdk') or {}).get('version')
+        pinned_ver = tuple(int(x) for x in str(pinned).split('.')[:2]) if pinned else None
+    except (ValueError, AttributeError, TypeError):
+        return
+    if pinned_ver and pinned_ver < ver:
+        raise RuntimeError(
+            f'global.json pins .NET SDK {pinned}, which is older than the project\'s target '
+            f'framework {target_framework}. Update global.json so the pinned SDK is at '
+            f'least {ver[0]}.{ver[1]}.'
+        )
+
+
+def _build_publish_command(dotnet: str, publish_dir, target_framework) -> str:
+    """Build the dotnet publish command line for the derived target framework."""
+    cmd = f'{dotnet} publish -c Release'
+    if target_framework:
+        cmd += f' --framework {target_framework}'
+    return f'{cmd} -o {publish_dir}'
+
+
+def _ensure_dotnet_sdk(log_file: Path, repo_path: Path | None = None,
+                       target_framework: str | None = None) -> str:
+    """Ensure a .NET SDK is installed. Returns the dotnet binary path.
+
+    When ``target_framework`` is given (derived from the csproj), the SDK
+    install channel and the toolchain check both follow it — never a
+    hardcoded version. When unknown, a missing SDK falls back to the
+    current LTS channel.
+    """
     import shutil as _shutil
     dotnet = _shutil.which("dotnet")
-    ef_tool = "/usr/local/bin/dotnet-ef"
-    ef_env = {"DOTNET_ROOT": "/usr/local/share/dotnet"}
     if dotnet:
         with log_file.open('a', encoding='utf-8') as h:
             h.write(f'Using existing .NET SDK: {dotnet}\n')
-            r = __import__('subprocess').run(['dotnet', '--version'], capture_output=True, text=True, timeout=15)
+            r = subprocess.run(['dotnet', '--version'], capture_output=True, text=True, timeout=15)
             h.write(f'.NET version: {r.stdout.strip()}\n')
+        if target_framework and repo_path is not None:
+            _ensure_framework_toolchain(dotnet, repo_path, target_framework, log_file)
         return dotnet
-    # Install .NET 9 SDK (LTS)
+    # Install the SDK matching the project's target framework, or latest LTS.
+    channel = 'LTS'
+    ver = _tfm_version(target_framework) if target_framework else None
+    if ver:
+        channel = f'{ver[0]}.{ver[1]}'
     with log_file.open('a', encoding='utf-8') as h:
-        h.write('Installing .NET 9 SDK...\n')
-    install_script = Path('/tmp/dotnet-install.sh')
+        h.write(f'Installing .NET {channel} SDK...\n')
     _run_command('curl -sSL -o /tmp/dotnet-install.sh https://dot.net/v1/dotnet-install.sh', Path('/tmp'), log_file)
-    _run_command('sudo bash /tmp/dotnet-install.sh --channel 9.0 --install-dir /usr/local/share/dotnet', Path('/tmp'), log_file)
+    _run_command(f'sudo bash /tmp/dotnet-install.sh --channel {channel} --install-dir {_DOTNET_INSTALL_DIR}', Path('/tmp'), log_file)
     _run_command('sudo ln -sf /usr/local/share/dotnet/dotnet /usr/local/bin/dotnet', Path('/'), log_file)
     return '/usr/local/bin/dotnet'
 
@@ -73,7 +244,31 @@ def _detect_dotnet_entrypoint(repo_path: Path, project_slug: str) -> str:
 
 
 
-def _reconcile_ef_migrations(repo_path: Path, db_conn: str, log_file: Path, env: dict | None = None) -> None:
+def _derive_ef_product_version(migrations_dir: Path, target_framework=None) -> str:
+    """ProductVersion to seed __EFMigrationsHistory rows with (informational).
+
+    Uses the snapshot's ProductVersion when present, else derives from the
+    project's target framework — never a hardcoded single version.
+    """
+    snapshot = migrations_dir / 'AppDbContextModelSnapshot.cs'
+    if snapshot.exists():
+        content = snapshot.read_text(errors='ignore')
+        # C# snapshot form: .HasAnnotation("ProductVersion", "9.0.11")
+        match = re.search(r'"ProductVersion"\s*,\s*"([^"]+)"', content)
+        if not match:
+            # XML/other forms: ProductVersion=9.0.11 or ProductVersion>9.0.11<
+            match = re.search(r'ProductVersion[=:>]\s*"?([0-9]+\.[^"<\s]+)', content)
+        if match:
+            return match.group(1)
+    ver = _tfm_version(target_framework) if target_framework else None
+    # ProductVersion is informational in __EFMigrationsHistory (EF does not
+    # validate it); fall back to the TFM-derived version, or a neutral
+    # placeholder when the csproj carries no plain netX.Y moniker.
+    return f'{ver[0]}.{ver[1]}.0' if ver else '0.0.0'
+
+
+def _reconcile_ef_migrations(repo_path: Path, db_conn: str, log_file: Path, env: dict | None = None,
+                             target_framework: str | None = None) -> None:
     """Reconcile EF migration history with existing database tables.
 
     If the database has tables but __EFMigrationsHistory is empty, the tables
@@ -138,15 +333,9 @@ def _reconcile_ef_migrations(repo_path: Path, db_conn: str, log_file: Path, env:
                 continue
             migrations.append(f.name.replace('.cs', ''))
 
-        # Determine EF version from snapshot
-        ef_version = '9.0.0'
-        snapshot = migrations_dir / 'AppDbContextModelSnapshot.cs'
-        if snapshot.exists():
-            import re
-            content = snapshot.read_text(errors='ignore')
-            match = re.search(r'ProductVersion.*?"([^"]+)"', content)
-            if match:
-                ef_version = match.group(1)
+        # Determine EF version for the history rows (informational only):
+        # snapshot's ProductVersion, else derived from the target framework.
+        ef_version = _derive_ef_product_version(migrations_dir, target_framework)
 
         with log_file.open('a', encoding='utf-8') as handle:
             for migration_id in migrations:
@@ -179,8 +368,10 @@ def _deploy_dotnet_environment(project: Project, environment: Environment, deplo
     service_name = f"saasclaw-{_slugify_system_name(project.slug)}-{environment.name}"
     publish_dir = runtime_root / 'publish'
 
-    # Ensure .NET SDK
-    dotnet = _ensure_dotnet_sdk(log_file)
+    # Ensure .NET SDK (channel + toolchain check follow the csproj's target framework)
+    target_framework = _detect_target_framework(repo_path)
+    _check_global_json(repo_path, target_framework, log_file)
+    dotnet = _ensure_dotnet_sdk(log_file, repo_path=repo_path, target_framework=target_framework)
     ef_tool = "/usr/local/bin/dotnet-ef"
 
     # Provision PostgreSQL database
@@ -231,6 +422,7 @@ def _deploy_dotnet_environment(project: Project, environment: Environment, deplo
 
     with log_file.open('a', encoding='utf-8') as handle:
         handle.write(f'.NET runtime root: {runtime_root}\n')
+        handle.write(f'.NET target framework: {target_framework or "(csproj default — no plain netX.Y moniker)"}\n')
         handle.write(f'.NET env file: {env_file}\n')
         handle.write(f'.NET publish dir: {publish_dir}\n')
         handle.write(f'.NET entrypoint: {entrypoint_dll}\n')
@@ -261,15 +453,15 @@ def _deploy_dotnet_environment(project: Project, environment: Environment, deplo
     if obj_release.is_dir():
         shutil.rmtree(obj_release, ignore_errors=True)
 
-    # Restore and publish
+    # Restore and publish (publish uses the framework derived from the csproj)
     _run_command(f'{dotnet} restore', repo_path, log_file)
     publish_dir.mkdir(parents=True, exist_ok=True)
-    _run_command(f'{dotnet} publish -c Release -o {publish_dir}', repo_path, log_file)
+    _run_command(_build_publish_command(dotnet, publish_dir, target_framework), repo_path, log_file)
 
     # Run EF Core migrations if Migrations directory exists or if no EnsureCreated seed
     migrations_dir = repo_path / 'Migrations'
     db_conn = env_values.get('ConnectionStrings__DefaultConnection', '')
-    ef_env = {"DOTNET_ROOT": "/usr/local/share/dotnet"}
+    ef_env = {"DOTNET_ROOT": _DOTNET_INSTALL_DIR}
     if db_conn:
         ef_env["DOTNET_CONNECTION_STRING"] = db_conn
         ef_env["ConnectionStrings__DefaultConnection"] = db_conn
@@ -309,7 +501,7 @@ def _deploy_dotnet_environment(project: Project, environment: Environment, deplo
     # __EFMigrationsHistory is empty, we need to mark existing migrations
     # as already applied before running database update, otherwise EF tries
     # to re-create tables and fails with "relation already exists".
-    _reconcile_ef_migrations(repo_path, db_conn, log_file, env=ef_env)
+    _reconcile_ef_migrations(repo_path, db_conn, log_file, env=ef_env, target_framework=target_framework)
 
     _run_command(
         f'{ef_tool} database update --context AppDbContext --project {repo_path}',
@@ -338,6 +530,7 @@ def _deploy_dotnet_environment(project: Project, environment: Environment, deplo
         env_file=str(publish_dir / '.env'),
         exec_start=f'/usr/local/bin/dotnet {entrypoint_dll} --urls http://0.0.0.0:{environment.app_port}',
         description=f'SaaSClaw .NET app for {service_name}',
+        environment_lines=[f'Environment=DOTNET_ROOT={_DOTNET_INSTALL_DIR}'],
     )
 
     # Nginx proxy (SPA via nginx, or standard if dotnet serves static files)
