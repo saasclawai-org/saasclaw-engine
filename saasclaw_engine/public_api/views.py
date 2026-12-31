@@ -706,6 +706,7 @@ def projects_list_create(request):
     bare_repo = _create_bare_repo(slug)
     fw = serializer.validated_data['framework']
     template_name = fw if fw in ('html', 'react', 'vite_react', 'nextjs', 'vue', 'svelte',
+                                   'astro',
                                    'django', 'flask', 'fastapi', 'supabase', 'hugo',
                                    'dotnet', 'react-dotnet', 'spring-boot', 'firebase', 'angular',
                                    'htmx', 'react-django') else 'html'
