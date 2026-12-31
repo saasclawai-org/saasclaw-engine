@@ -54,13 +54,20 @@ def _detect_node_version(repo_path: Path) -> str | None:
             engines = pkg.get('engines', {})
             node_spec = engines.get('node', '')
             if node_spec:
-                # Range spec like ">=18.18.0" is a MINIMUM, not an exact pin —
-                # prefer the highest installed Node major that satisfies it.
-                m = _re.match(r'^\s*>=\s*v?(\d+)', node_spec)
+                # Range spec like ">=22.23.4" is a MINIMUM, not an exact pin: pick an
+                # installed Node that satisfies the WHOLE minimum (major.minor.patch),
+                # not just its major. (2026-12-31: ">=22.23.4" used to resolve to the
+                # fnm-managed 22.23.0, which Astro 7 rejects.)
+                m = _re.match(r'^\s*>=\s*v?(\d+)(?:\.(\d+))?(?:\.(\d+))?', node_spec)
                 if m and '<' not in node_spec:
-                    best = _resolve_node_minimum(int(m.group(1)))
-                    if best:
-                        return best
+                    minimum = tuple(int(x) if x is not None else 0 for x in m.groups())
+                    choice = _resolve_node_minimum(minimum)
+                    if choice == 'system':
+                        return None            # the Node on the deploy PATH satisfies it
+                    if choice:
+                        return choice
+                    # nothing installed satisfies the minimum: fall through to the old
+                    # major-only guess so the tool's own version error surfaces
                 m = _re.search(r'(\d+)', node_spec)
                 if m:
                     return m.group(1)
@@ -70,30 +77,83 @@ def _detect_node_version(repo_path: Path) -> str | None:
     return None
 
 
-def _resolve_node_minimum(minimum: int) -> str | None:
-    """Return the highest installed Node major >= minimum (fnm versions or system node)."""
+def _prisma_major(repo_path: Path) -> int | None:
+    """Major version of the `prisma` CLI the project declares, or None when unknown."""
+    import json as _json
+    import re as _re
+    try:
+        pkg = _json.loads((repo_path / 'package.json').read_text())
+    except (OSError, ValueError):
+        return None
+    for section in ('devDependencies', 'dependencies'):
+        spec = str((pkg.get(section) or {}).get('prisma') or '')
+        m = _re.search(r'(\d+)', spec)
+        if m:
+            return int(m.group(1))
+    return None
+
+
+def _prisma_db_push_command(repo_path: Path) -> str:
+    """`prisma db push` for the project's Prisma major.
+
+    Prisma 7 removed `--skip-generate` (it prints the command help and exits 1);
+    Prisma 6 and older keep the flag so the push does not trigger a second generate.
+    """
+    if (_prisma_major(repo_path) or 0) >= 7:
+        return 'npx prisma db push'
+    return 'npx prisma db push --skip-generate'
+
+
+def _installed_node_versions():
+    """Every Node a deploy can use: [(version_tuple, fnm_dir_or_None)].
+
+    An fnm-managed Node is given by its directory name (e.g. 'v22.23.0'); None means
+    the `node` on the deploy PATH (the default when no version is detected).
+    """
     import os as _os
     import re as _re
+    import shutil as _shutil
     import subprocess as _subprocess
 
-    majors = set()
+    found = []
     versions_dir = f'{FNM_PATH}/node-versions'
     if _os.path.isdir(versions_dir):
         for child in _os.listdir(versions_dir):
-            m = _re.match(r'v(\d+)', child)
+            m = _re.match(r'v(\d+)\.(\d+)\.(\d+)$', child)
+            if m and _os.path.isdir(f'{versions_dir}/{child}/installation/bin'):
+                found.append((tuple(int(x) for x in m.groups()), child[1:]))
+    node = _shutil.which('node')
+    if node:
+        try:
+            out = _subprocess.run(
+                [node, '--version'], capture_output=True, text=True, timeout=5,
+            ).stdout.strip()
+            m = _re.match(r'v(\d+)\.(\d+)\.(\d+)', out)
             if m:
-                majors.add(int(m.group(1)))
-    try:
-        out = _subprocess.run(
-            ['/usr/bin/node', '--version'], capture_output=True, text=True, timeout=5,
-        ).stdout.strip()
-        m = _re.match(r'v(\d+)', out)
-        if m:
-            majors.add(int(m.group(1)))
-    except Exception:
-        pass
-    eligible = sorted(m for m in majors if m >= minimum)
-    return str(eligible[-1]) if eligible else None
+                found.append((tuple(int(x) for x in m.groups()), None))
+        except Exception:
+            pass
+    return found
+
+
+def _resolve_node_minimum(minimum) -> str | None:
+    """Pick an installed Node that satisfies ``minimum`` (a (major, minor, patch) tuple).
+
+    Returns the version string of an fnm-managed Node, the string 'system' when the
+    Node on the deploy PATH is the choice, or None when nothing installed satisfies
+    the minimum. Among the candidates the OLDEST satisfying one wins, which keeps
+    the previous behaviour for existing projects (">=18" still builds on Node 22).
+    """
+    best = None
+    best_ver = None
+    for ver, managed in _installed_node_versions():
+        if ver < tuple(minimum):
+            continue
+        if best_ver is None or ver < best_ver:
+            best_ver, best = ver, managed
+    if best_ver is None:
+        return None
+    return 'system' if best is None else best
 
 
 def _node_binary_path(version: str) -> str:
@@ -197,7 +257,7 @@ def _deploy_node_ssr_environment(project: Project, environment: Environment, dep
             if '=' in line and not line.startswith('#'):
                 k, _, v = line.partition('=')
                 prisma_env[k] = v
-        _run_command('npx prisma db push --skip-generate', repo_path, log_file, env=prisma_env)
+        _run_command(_prisma_db_push_command(repo_path), repo_path, log_file, env=prisma_env)
         with log_file.open('a', encoding='utf-8') as h:
             h.write('Prisma db push complete.\n')
 
