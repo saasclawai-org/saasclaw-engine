@@ -8,7 +8,7 @@ from datetime import datetime, timezone, timedelta
 from django.http import JsonResponse
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_http_methods
-from .hubspot_mcp import require_jwt
+from .hubspot_mcp import require_jwt, get_project_for_request
 
 logger = logging.getLogger(__name__)
 
@@ -21,7 +21,6 @@ HS_BASE = f'https://app.hubspot.com/contacts/{HUBSPOT_PORTAL}'
 @require_jwt
 def hubspot_dashboard_data(request):
     """Return cached dashboard data: companies, contacts, tickets with sentiment + health."""
-    from saasclaw_engine.projects.models import Project
     from saasclaw_engine.public_api.models import HubspotCompany, HubspotContact, HubspotTicket
 
     project_slug = request.GET.get('project', 'hubspot-health-checker')
@@ -32,9 +31,8 @@ def hubspot_dashboard_data(request):
         except Exception:
             pass
 
-    try:
-        project = Project.objects.get(slug=project_slug)
-    except Project.DoesNotExist:
+    project, error = get_project_for_request(request, project_slug)
+    if error:
         return JsonResponse({'error': 'Project not found'}, status=404)
 
     companies = HubspotCompany.objects.filter(project=project).prefetch_related('contacts', 'tickets')
@@ -274,12 +272,10 @@ def _calculate_health(contacts_count, days_since, lifecycle_stage, tickets, comp
 def hubspot_topic_graph(request):
     """Returns the ticket topic graph — clusters of similar tickets with stats."""
     from .models import TicketTopic
-    from saasclaw_engine.projects.models import Project
 
     project_slug = request.GET.get('project', 'hubspot-health-checker')
-    try:
-        project = Project.objects.get(slug=project_slug)
-    except Project.DoesNotExist:
+    project, error = get_project_for_request(request, project_slug)
+    if error:
         return JsonResponse({'error': 'Project not found'}, status=404)
 
     topics = TicketTopic.objects.filter(project=project).order_by('-ticket_count')
@@ -312,13 +308,11 @@ def hubspot_topic_graph(request):
 @require_jwt
 def hubspot_sync_status(request):
     """Return the last sync timestamp for the project."""
-    from saasclaw_engine.projects.models import Project
     from saasclaw_engine.public_api.models import HubspotCompany
 
     project_slug = request.GET.get('project', 'hubspot-health-checker')
-    try:
-        project = Project.objects.get(slug=project_slug)
-    except Project.DoesNotExist:
+    project, error = get_project_for_request(request, project_slug)
+    if error:
         return JsonResponse({'error': 'Project not found'}, status=404)
 
     # Find the most recent synced_at across all companies for this project
@@ -334,7 +328,6 @@ def hubspot_sync_status(request):
 def hubspot_sync_trigger(request):
     """Trigger a manual HubSpot sync. Runs the management command inline."""
     import subprocess
-    from saasclaw_engine.projects.models import Project
 
     try:
         body = json.loads(request.body) if request.body else {}
@@ -342,9 +335,8 @@ def hubspot_sync_trigger(request):
         body = {}
 
     project_slug = body.get('project', request.GET.get('project', 'hubspot-health-checker'))
-    try:
-        project = Project.objects.get(slug=project_slug)
-    except Project.DoesNotExist:
+    project, error = get_project_for_request(request, project_slug)
+    if error:
         return JsonResponse({'error': 'Project not found'}, status=404)
 
     try:

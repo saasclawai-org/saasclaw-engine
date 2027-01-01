@@ -42,6 +42,46 @@ def _get_single_user_password():
     return getattr(settings, 'SAASCLAW_SINGLE_USER_PASSWORD', '')
 
 
+SIGNUP_PENDING_DETAIL = (
+    'Account created. It is pending approval by the site owner; '
+    'sign-in is enabled once it has been approved.'
+)
+SIGNUP_CLOSED_DETAIL = 'Sign-up is closed. Ask the site owner for an account.'
+ACCOUNT_PENDING_DETAIL = 'This account is pending approval or has been disabled.'
+
+
+def _api_signup_mode():
+    """Who may create an account through the public API.
+
+    'approval' (default) — the account is created disabled and gets no tokens until
+    the site owner activates it (Django admin -> Users).
+    'open'   — accounts work immediately (the old behaviour).
+    'closed' — nobody can sign up.
+    """
+    mode = (getattr(settings, 'SAASCLAW_API_SIGNUP', 'approval') or 'approval').strip().lower()
+    return mode if mode in ('open', 'approval', 'closed') else 'approval'
+
+
+def _user_after_social_login(email, provider):
+    """Find the user behind a verified social-login email, honouring the sign-up mode.
+
+    Returns (user, None) when sign-in may proceed, or (None, Response) when it may not.
+    """
+    user = User.objects.filter(email=email).first()
+    if user is not None:
+        if not user.is_active:
+            return None, Response({'detail': ACCOUNT_PENDING_DETAIL}, status=status.HTTP_403_FORBIDDEN)
+        return user, None
+    mode = _api_signup_mode()
+    if mode == 'closed':
+        return None, Response({'detail': SIGNUP_CLOSED_DETAIL}, status=status.HTTP_403_FORBIDDEN)
+    user = User.objects.create_user(username=email, email=email, is_active=(mode == 'open'))
+    logger.info('Created user via %s auth (sign-up mode=%s, user id=%s)', provider, mode, user.id)
+    if mode == 'approval':
+        return None, Response({'detail': SIGNUP_PENDING_DETAIL, 'pending': True}, status=status.HTTP_201_CREATED)
+    return user, None
+
+
 def _get_or_create_single_user(password=''):
     """In single-user mode, return the default admin user.
 
@@ -133,9 +173,17 @@ def register_view(request):
             {'detail': 'Registration disabled in single-user mode.'},
             status=status.HTTP_403_FORBIDDEN,
         )
+    mode = _api_signup_mode()
+    if mode == 'closed':
+        return Response({'detail': SIGNUP_CLOSED_DETAIL}, status=status.HTTP_403_FORBIDDEN)
     serializer = RegisterSerializer(data=request.data)
     serializer.is_valid(raise_exception=True)
     user = serializer.save()
+    if mode == 'approval':
+        user.is_active = False
+        user.save(update_fields=['is_active'])
+        logger.info('Public API sign-up pending approval (user id=%s)', user.id)
+        return Response({'detail': SIGNUP_PENDING_DETAIL, 'pending': True}, status=status.HTTP_201_CREATED)
     refresh = RefreshToken.for_user(user)
     return Response({
         'access': str(refresh.access_token),
@@ -191,6 +239,8 @@ def login_view(request):
             {'detail': 'Invalid credentials.'},
             status=status.HTTP_401_UNAUTHORIZED,
         )
+    if not user.is_active:
+        return Response({'detail': ACCOUNT_PENDING_DETAIL}, status=status.HTTP_403_FORBIDDEN)
     refresh = RefreshToken.for_user(user)
     return Response({
         'access': str(refresh.access_token),
@@ -214,6 +264,11 @@ def token_refresh(request):
         from rest_framework_simplejwt.tokens import RefreshToken
         token = RefreshToken(refresh_token)
         user = User.objects.get(id=token['user_id'])
+        if not user.is_active:
+            return Response(
+                {'detail': 'Invalid or expired refresh token.'},
+                status=status.HTTP_401_UNAUTHORIZED,
+            )
         new_refresh = RefreshToken.for_user(user)
         return Response({
             'access': str(new_refresh.access_token),
@@ -279,12 +334,9 @@ def google_auth(request):
         return Response({'detail': 'Google token has no email.'}, status=status.HTTP_400_BAD_REQUEST)
 
     # Find or create user
-    user, created = User.objects.get_or_create(
-        email=email,
-        defaults={'username': email, 'is_active': True}
-    )
-    if created:
-        logger.info('Created user via Google auth: %s', email)
+    user, error = _user_after_social_login(email, 'Google')
+    if error:
+        return error
 
     refresh = RefreshToken.for_user(user)
     return Response({
@@ -366,12 +418,9 @@ def github_auth(request):
         return Response({'detail': 'GitHub account has no verified email.'}, status=status.HTTP_400_BAD_REQUEST)
 
     # Find or create user
-    user, created = User.objects.get_or_create(
-        email=email,
-        defaults={'username': email, 'is_active': True}
-    )
-    if created:
-        logger.info('Created user via GitHub auth: %s', email)
+    user, error = _user_after_social_login(email, 'GitHub')
+    if error:
+        return error
 
     refresh = RefreshToken.for_user(user)
     return Response({

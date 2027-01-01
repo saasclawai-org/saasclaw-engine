@@ -46,6 +46,8 @@ class ApiKey(models.Model):
         key_hash = ApiKey.hash_key(key)
         try:
             apikey = ApiKey.objects.select_related('user').get(key_hash=key_hash, active=True)
+            if not apikey.user.is_active:
+                return None, None  # pending approval or disabled: keys stop working too
             return apikey, apikey.user
         except ApiKey.DoesNotExist:
             return None, None

@@ -1,12 +1,15 @@
 """Public API for static site form submissions.
 
 POST /api/forms/{slug}/  — accept form data from any static site
-GET  /api/forms/{slug}/list/  — list submissions (project owner, staff only)
-GET  /api/forms/{slug}/{id}/ — single submission detail (project owner, staff only)
-DELETE /api/forms/{slug}/{id}/ — delete a submission (project owner, staff only)
+GET  /api/forms/{slug}/list/  — list submissions (logged-in project owner or staff only)
+GET  /api/forms/{slug}/{id}/ — single submission detail (logged-in project owner or staff only)
+DELETE /api/forms/{slug}/{id}/ — delete a submission (logged-in project owner or staff only)
 
 Security:
 - Per-project API key required on every POST submission
+- The API key only allows submitting and reading /data/. It ships inside every page
+  the site serves, so it is never accepted for listing (visitor IP, browser) or
+  deleting submissions: those need a logged-in project owner or staff.
 - Rate limiting: 10 submissions per minute per IP per project
 - Origin validation against project's deployed domains
 - Honeypot anti-spam
@@ -212,16 +215,19 @@ def submit_form(request, slug):
 @csrf_exempt
 @require_http_methods(["GET", "DELETE"])
 def form_submissions(request, slug):
-    """List or bulk-delete form submissions. Project owner/staff only."""
+    """List or bulk-delete form submissions.
+
+    Logged-in project owner or staff only. The project's form key is NOT accepted
+    here: it ships inside every page the site serves, so it proves nothing about
+    who is asking.
+    """
     try:
         project = Project.objects.get(slug=slug)
     except Project.DoesNotExist:
         return JsonResponse({'ok': False, 'error': 'Not found.'}, status=404)
 
     if not _can_manage(request.user, project):
-        api_key = request.META.get('HTTP_X_FORM_KEY', '')
-        if not api_key or api_key != project.form_api_key:
-            return HttpResponseForbidden('Access denied.')
+        return HttpResponseForbidden('Access denied.')
 
     if request.method == 'DELETE':
         FormSubmission.objects.filter(project=project).delete()
@@ -261,16 +267,19 @@ def form_submissions(request, slug):
 @csrf_exempt
 @require_http_methods(["GET", "DELETE"])
 def form_submission_detail(request, slug, pk):
-    """View or delete a single submission. Project owner/staff only."""
+    """View or delete a single submission.
+
+    Logged-in project owner or staff only. The project's form key is NOT accepted
+    here: it ships inside every page the site serves, so it proves nothing about
+    who is asking.
+    """
     try:
         project = Project.objects.get(slug=slug)
     except Project.DoesNotExist:
         return JsonResponse({'ok': False, 'error': 'Not found.'}, status=404)
 
     if not _can_manage(request.user, project):
-        api_key = request.META.get('HTTP_X_FORM_KEY', '')
-        if not api_key or api_key != project.form_api_key:
-            return HttpResponseForbidden('Access denied.')
+        return HttpResponseForbidden('Access denied.')
 
     try:
         submission = FormSubmission.objects.get(project=project, pk=pk)

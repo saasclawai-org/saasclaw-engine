@@ -17,6 +17,7 @@ import functools
 import requests
 import urllib.request
 import urllib.error
+from django.conf import settings
 from django.http import JsonResponse, HttpResponseRedirect
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_http_methods
@@ -26,19 +27,67 @@ from .models import HubSpotConnection
 logger = logging.getLogger(__name__)
 
 
+def _user_from_request(request):
+    """The User behind a valid Bearer JWT, or None when there is no usable token.
+
+    Signature and expiry are checked the same way as the rest of the public API
+    (inactive users are rejected). In single-user mode a valid token acts as the
+    admin user — the rule views._get_user applies too.
+    """
+    auth = request.headers.get('Authorization', '')
+    if not auth.startswith('Bearer '):
+        return None
+    try:
+        from rest_framework_simplejwt.authentication import JWTAuthentication
+        result = JWTAuthentication().authenticate(request)
+    except Exception:
+        return None
+    if not result:
+        return None
+    user = result[0]
+    if getattr(settings, 'SAASCLAW_SINGLE_USER', False):
+        from django.contrib.auth.models import User
+        return User.objects.filter(is_superuser=True).first() or user
+    return user
+
+
+def _can_access_project(user, project):
+    """Project owner or staff only."""
+    return bool(user) and bool(user.is_superuser or user.is_staff or project.owner_id == user.id)
+
+
+def get_project_for_request(request, slug):
+    """Look up a project for a HubSpot endpoint: owner or staff only.
+
+    Returns (project, None), or (None, error_response). A caller who may not manage
+    the project gets the same 404 as a missing slug, so these endpoints never reveal
+    which projects exist or whether one is connected to HubSpot.
+    """
+    from saasclaw_engine.projects.models import Project
+    try:
+        project = Project.objects.get(slug=slug)
+    except Project.DoesNotExist:
+        return None, JsonResponse({'error': 'project not found'}, status=404)
+    if not _can_access_project(getattr(request, 'jwt_user', None), project):
+        return None, JsonResponse({'error': 'project not found'}, status=404)
+    return project, None
+
+
 def require_jwt(view_func):
-    """Decorator: require a valid JWT token in Authorization header."""
+    """Decorator: require a valid JWT token in Authorization header.
+
+    The token's User is attached as ``request.jwt_user`` so the view can check
+    project ownership (see get_project_for_request).
+    """
     @functools.wraps(view_func)
     def wrapper(request, *args, **kwargs):
         auth = request.headers.get('Authorization', '')
-        if not auth.startswith('Bearer '):
-            return JsonResponse({'error': 'Authentication required'}, status=401)
-        token = auth[7:]
-        try:
-            from rest_framework_simplejwt.tokens import AccessToken
-            AccessToken(token)  # Validates signature + expiry
-        except Exception:
+        user = _user_from_request(request)
+        if user is None:
+            if not auth.startswith('Bearer '):
+                return JsonResponse({'error': 'Authentication required'}, status=401)
             return JsonResponse({'error': 'Invalid or expired token'}, status=401)
+        request.jwt_user = user
         return view_func(request, *args, **kwargs)
     return wrapper
 
@@ -87,16 +136,28 @@ def _generate_pkce():
 @csrf_exempt
 @require_http_methods(['GET'])
 def hubspot_oauth_start(request):
-    """Initiate HubSpot OAuth flow with PKCE."""
-    from saasclaw_engine.projects.models import Project
+    """Initiate HubSpot OAuth flow with PKCE.
+
+    Project owner or staff only (Bearer JWT, or a logged-in session). Without this
+    check anyone could start a connect flow that re-points another project's
+    HubSpot connection at their own HubSpot account.
+    """
+    user = _user_from_request(request)
+    if user is None and getattr(request, 'user', None) is not None and request.user.is_authenticated:
+        user = request.user
+    if user is None:
+        return JsonResponse({'error': 'Authentication required'}, status=401)
 
     project_slug = request.GET.get('project', '')
     if not project_slug:
         return JsonResponse({'error': 'project parameter required'}, status=400)
 
     try:
+        from saasclaw_engine.projects.models import Project
         project = Project.objects.get(slug=project_slug)
     except Project.DoesNotExist:
+        return JsonResponse({'error': 'project not found'}, status=404)
+    if not _can_access_project(user, project):
         return JsonResponse({'error': 'project not found'}, status=404)
 
     verifier, challenge = _generate_pkce()
@@ -297,12 +358,9 @@ def hubspot_mcp_call(request):
     if not project_slug:
         return JsonResponse({'error': 'project required'}, status=400)
 
-    from saasclaw_engine.projects.models import Project
-
-    try:
-        project = Project.objects.get(slug=project_slug)
-    except Project.DoesNotExist:
-        return JsonResponse({'error': 'project not found'}, status=404)
+    project, error = get_project_for_request(request, project_slug)
+    if error:
+        return error
 
     action = body.get('action', '')
 
@@ -490,12 +548,31 @@ from datetime import datetime
 from django.views.decorators.http import require_POST
 
 CHATLOG_PATH = '/tmp/hubspot-chatbot.log'
+# The log is best-effort debugging; never let it grow without bound.
+CHATLOG_MAX_BYTES = 5 * 1024 * 1024
+CHATLOG_MAX_LINE = 1000
+
+
+def _can_use_chatlog(user):
+    """The chatbot belongs to the HubSpot health-checker app.
+
+    Staff, or the owner of that project. Any other signed-in user has no business
+    writing to a server-side log file.
+    """
+    if not user:
+        return False
+    if user.is_superuser or user.is_staff:
+        return True
+    from saasclaw_engine.projects.models import Project
+    return Project.objects.filter(slug='hubspot-health-checker', owner_id=user.id).exists()
 
 
 @require_POST
 @require_jwt
 def hubspot_chatlog(request):
     """Append a chatbot debug entry to the server log file."""
+    if not _can_use_chatlog(getattr(request, 'jwt_user', None)):
+        return JsonResponse({'ok': False, 'error': 'forbidden'}, status=403)
     try:
         data = json.loads(request.body)
     except (json.JSONDecodeError, ValueError):
@@ -512,11 +589,12 @@ def hubspot_chatlog(request):
             line += ' ' + json.dumps(extra, default=str)[:500]
         except (TypeError, ValueError):
             line += f' {extra}'
-    line += '\n'
+    line = line[:CHATLOG_MAX_LINE] + '\n'
 
     try:
-        with open(CHATLOG_PATH, 'a') as f:
-            f.write(line)
+        if not os.path.exists(CHATLOG_PATH) or os.path.getsize(CHATLOG_PATH) < CHATLOG_MAX_BYTES:
+            with open(CHATLOG_PATH, 'a') as f:
+                f.write(line)
     except OSError:
         pass  # best effort
 
