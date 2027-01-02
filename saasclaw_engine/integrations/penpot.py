@@ -460,9 +460,29 @@ def _name_to_pascal(name: str) -> str:
     return ''.join(p.capitalize() for p in parts if p)
 
 
-def _weight_to_compose(weight: int | float) -> str:
-    """Map numeric font weight to Compose FontWeight constant."""
-    w = int(weight)
+# Penpot keeps a text style's NAME in the font's ``style`` field ("regular", "bold",
+# "light"…), so a weight can reach us as a name, a number or a numeric string.
+_NAMED_WEIGHTS = {
+    'thin': 100, 'hairline': 100, 'extralight': 200, 'ultralight': 200, 'light': 300,
+    'normal': 400, 'regular': 400, 'book': 400, 'medium': 500, 'semibold': 600, 'demibold': 600,
+    'bold': 700, 'extrabold': 800, 'ultrabold': 800, 'black': 900, 'heavy': 900,
+}
+
+
+def _weight_to_compose(weight) -> str:
+    """Map a font weight to a Compose FontWeight constant.
+
+    Anything unrecognised falls back to Normal (400): a font weight must never break an
+    import (``int('bold')`` used to turn every file with a named weight into a 500).
+    """
+    try:
+        if isinstance(weight, str):
+            text = weight.strip().lower()
+            w = int(text) if text.isdigit() else _NAMED_WEIGHTS.get(text, 400)
+        else:
+            w = int(weight)
+    except (TypeError, ValueError):
+        w = 400
     mapping = {
         100: 'Thin', 200: 'ExtraLight', 300: 'Light', 400: 'Normal',
         500: 'Medium', 600: 'SemiBold', 700: 'Bold', 800: 'ExtraBold', 900: 'Black',

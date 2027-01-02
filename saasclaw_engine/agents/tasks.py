@@ -1,3 +1,4 @@
+import os
 from celery import shared_task
 
 from saasclaw_engine.deployments.service import deploy_preview, deploy_production
@@ -222,7 +223,7 @@ def take_screenshot(slug: str) -> bool:
             return False
         project_dir = Path(project.workspace_root) if project.workspace_root else None
         if not project_dir or not project_dir.exists():
-            project_dir = Path('/srv/saasclaw/projects') / slug
+            project_dir = Path(os.environ.get('SAASCLAW_PROJECTS_BASE', '/srv/saasclaw/projects')) / slug
         project_dir.mkdir(parents=True, exist_ok=True)
         screenshot_path = project_dir / 'screenshot.png'
 

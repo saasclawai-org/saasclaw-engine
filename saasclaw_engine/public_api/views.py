@@ -32,6 +32,10 @@ from .serializers import (
 
 logger = logging.getLogger(__name__)
 
+# Where deployed projects live. /srv/saasclaw/projects on the server (needs root + the saasclaw user);
+# overridable so CI and dev boxes can exercise project creation elsewhere.
+PROJECTS_BASE = os.environ.get('SAASCLAW_PROJECTS_BASE', '/srv/saasclaw/projects')
+
 def _is_single_user():
     """Check if single-user mode is enabled (reads from settings at runtime)."""
     return getattr(settings, 'SAASCLAW_SINGLE_USER', False)
@@ -748,8 +752,8 @@ def projects_list_create(request):
     from saasclaw_engine.deployments.models import Environment
     from django.conf import settings as dj_settings
 
-    workspace_path = f'/srv/saasclaw/projects/{slug}/repo'
-    _run_as_saasclaw(['mkdir', '-p', f'/srv/saasclaw/projects/{slug}'], capture_output=True, timeout=5)
+    workspace_path = f'{PROJECTS_BASE}/{slug}/repo'
+    _run_as_saasclaw(['mkdir', '-p', f'{PROJECTS_BASE}/{slug}'], capture_output=True, timeout=5)
 
     # Create bare repo + starter template (same as website)
     bare_repo = _create_bare_repo(slug)
@@ -941,7 +945,7 @@ def files_list(request, slug):
         return err
 
     from saasclaw_engine.agent.tools import list_files
-    workspace = project.workspace_root or f'/srv/saasclaw/projects/{slug}/repo'
+    workspace = project.workspace_root or f'{PROJECTS_BASE}/{slug}/repo'
     result = list_files(workspace, request.query_params.get('path', '.'))
     try:
         entries = json.loads(result)
@@ -960,7 +964,7 @@ def file_detail(request, slug, path):
         return err
 
     from saasclaw_engine.agent.tools import read_file, write_file
-    workspace = project.workspace_root or f'/srv/saasclaw/projects/{slug}/repo'
+    workspace = project.workspace_root or f'{PROJECTS_BASE}/{slug}/repo'
 
     if request.method == 'GET':
         result = read_file(workspace, path)
@@ -1289,7 +1293,7 @@ def env_list_create(request, slug):
 
     if request.method == 'GET':
         from saasclaw_engine.agent.tools import get_env_vars
-        workspace = project.workspace_root or f'/srv/saasclaw/projects/{slug}/repo'
+        workspace = project.workspace_root or f'{PROJECTS_BASE}/{slug}/repo'
         result = get_env_vars(workspace)
         env_vars = []
         for line in result.strip().split('\n'):
@@ -1309,7 +1313,7 @@ def env_list_create(request, slug):
     serializer = EnvVarSerializer(data=request.data)
     serializer.is_valid(raise_exception=True)
     from saasclaw_engine.agent.tools import set_env_var
-    workspace = project.workspace_root or f'/srv/saasclaw/projects/{slug}/repo'
+    workspace = project.workspace_root or f'{PROJECTS_BASE}/{slug}/repo'
     result = set_env_var(
         workspace,
         serializer.validated_data['key'],
@@ -1420,7 +1424,7 @@ def deploy_trigger(request, slug):
     if err:
         return err
 
-    workspace = project.workspace_root or f'/srv/saasclaw/projects/{slug}/repo'
+    workspace = project.workspace_root or f'{PROJECTS_BASE}/{slug}/repo'
     environment = request.data.get('environment', 'preview')
     # Merge pending wizard work (session work branch) into main before deploying —
     # parity with the website Deploy button flow. Non-fatal on failure.
@@ -1526,7 +1530,7 @@ def deploy_trigger(request, slug):
         run_cmd('git -c user.email="deploy@saasclaw.ai" -c user.name="Deploy" commit -m "Deploy: preview deployment"')
 
     # Determine deploy path
-    web_root = f'/srv/saasclaw/projects/{slug}/web'
+    web_root = f'{PROJECTS_BASE}/{slug}/web'
 
     if dist_dir:
         # Copy build output to web root
@@ -1644,8 +1648,8 @@ def deploy_status(request, slug):
     ).order_by('-id').first()
 
     # Check if APK exists (Android) or web root exists (web apps)
-    apk_path = f'/srv/saasclaw/projects/{slug}/runtime/preview/app-debug.apk'
-    web_root = f'/srv/saasclaw/projects/{slug}/web'
+    apk_path = f'{PROJECTS_BASE}/{slug}/runtime/preview/app-debug.apk'
+    web_root = f'{PROJECTS_BASE}/{slug}/web'
     is_android = project.framework == 'android'
     is_deployed = False
     if is_android:
@@ -1700,7 +1704,7 @@ def deploy_history(request, slug):
         return err
 
     # Starter app doesn't have a Deployment model — return project status
-    web_root = f'/srv/saasclaw/projects/{slug}/web'
+    web_root = f'{PROJECTS_BASE}/{slug}/web'
     deployed = os.path.isdir(web_root) and os.path.exists(os.path.join(web_root, 'index.html'))
 
     if deployed:
@@ -1726,7 +1730,7 @@ def git_status_view(request, slug):
         return err
 
     from saasclaw_engine.agent.tools import git_status
-    workspace = project.workspace_root or f'/srv/saasclaw/projects/{slug}/repo'
+    workspace = project.workspace_root or f'{PROJECTS_BASE}/{slug}/repo'
     result = git_status(workspace)
     return Response({'result': result})
 
@@ -1741,7 +1745,7 @@ def git_diff_view(request, slug):
         return err
 
     from saasclaw_engine.agent.tools import git_diff
-    workspace = project.workspace_root or f'/srv/saasclaw/projects/{slug}/repo'
+    workspace = project.workspace_root or f'{PROJECTS_BASE}/{slug}/repo'
     cached = request.query_params.get('cached', 'false').lower() == 'true'
     result = git_diff(workspace, cached)
     return Response({'result': result})
@@ -1760,7 +1764,7 @@ def git_commit_view(request, slug):
     serializer.is_valid(raise_exception=True)
 
     from saasclaw_engine.agent.tools import git_commit
-    workspace = project.workspace_root or f'/srv/saasclaw/projects/{slug}/repo'
+    workspace = project.workspace_root or f'{PROJECTS_BASE}/{slug}/repo'
     result = git_commit(workspace, serializer.validated_data['message'])
     return Response({'result': result})
 
@@ -1777,7 +1781,7 @@ def project_status(request, slug):
         return err
 
     from saasclaw_engine.agent.tools import _project_status_tool
-    workspace = project.workspace_root or f'/srv/saasclaw/projects/{slug}/repo'
+    workspace = project.workspace_root or f'{PROJECTS_BASE}/{slug}/repo'
     section = request.query_params.get('section', 'all')
     result = _project_status_tool(workspace, section)
     return Response({'result': result})
